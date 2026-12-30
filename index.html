@@ -28,6 +28,7 @@ video{width:100%;height:100%;object-fit:cover;display:block}
 #meta{display:flex;justify-content:space-between;align-items:center;font-size:14px;color:#56606b}
 #meta button{background:none;color:#56606b;padding:0 4px}
 article{padding:14px 0 10px;border-top:1px solid #dfe3e8}
+.dir{color:#56606b;font-size:15px;font-weight:600}
 .q{overflow-x:auto;overflow-y:hidden;padding:5px 0}
 .a{display:inline-block;max-width:100%;overflow-x:auto;overflow-y:hidden;background:#ffd60a;padding:6px 12px;margin:8px 0;font-size:22px;font-weight:700;border-radius:4px}
 .warn{color:#a11515;font-size:14px;margin:4px 0}
@@ -45,7 +46,17 @@ dialog p{margin:0 0 12px;font-size:15px;color:#3c454e}
 label{display:block;font-weight:600;font-size:15px;margin-bottom:12px}
 label input,label select{display:block;width:100%;height:46px;margin-top:4px;border:1px solid #9aa4ae;border-radius:10px;padding:0 12px;background:#fff;color:#14181d;font-size:16px}
 #go{width:100%;background:#14181d;color:#fff}
+.view #cam,.view #clear{display:none}
+.view #sheet{padding:calc(12px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}
+.view #meta,.view #list,.view #empty{max-width:760px;margin-inline:auto}
+.view #cost{font-weight:600}
+.view article:first-child .q{font-size:20px}
+.view article:first-child .a{font-size:32px}
+#qr{display:block;width:220px;height:220px;margin:0 auto 12px;image-rendering:pixelated}
+#url{font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row button{flex:1;background:#eceff2;color:#14181d}.row .main{flex-basis:100%;background:#14181d;color:#fff}
 @media(orientation:landscape){body{flex-direction:row}#cam{flex:0 0 50%}}
+@media(orientation:landscape) and (min-width:900px){#cam{flex:0 0 64%}video{object-fit:contain}}
 </style>
 </head>
 <body>
@@ -53,8 +64,10 @@ label input,label select{display:block;width:100%;height:46px;margin-top:4px;bor
   <video id="v" autoplay playsinline muted></video>
   <div id="bar">
     <button id="torch" hidden>Light</button>
+    <button id="rot">Rotate</button>
     <button id="scan">Scan now</button>
     <button id="pause">Pause</button>
+    <button id="share">Answer page</button>
     <button id="cfg">Settings</button>
   </div>
   <div id="status" role="status">Starting</div>
@@ -72,10 +85,21 @@ label input,label select{display:block;width:100%;height:46px;margin-top:4px;bor
     <option value="claude-haiku-5-5">Haiku 5.5 (recommended)</option>
     <option value="claude-sonnet-5-5">Sonnet 5.5 (20x the price)</option>
     <option value="claude-opus-5-5">Opus 5.5 (40x the price)</option></select></label>
+  <label>Camera<select id="camera"></select></label>
+  <p id="res"></p>
   <label>Take a frame every<select id="every"><option value="1000">1 second</option><option value="2000">2 seconds</option></select></label>
   <label>Pause after spending ($ per session)<input id="cap" type="number" min="0.05" step="0.05" inputmode="decimal"></label>
   <button id="go">Save and start</button>
 </form></dialog>
+
+<dialog id="sh">
+  <h1>Answer page</h1>
+  <p>Shows every answer and updates by itself. Keep this scanner window visible, since it pauses when hidden. Scan the code with your phone's camera.</p>
+  <canvas id="qr" aria-label="QR code for the answer page"></canvas>
+  <label>Private link<input id="url" readonly></label>
+  <p>Anyone with this link can see your answers. It doesn't contain your API key. New link shuts off the old one.</p>
+  <div class="row"><button id="opn" class="main">Open on this computer</button><button id="cpy">Copy link</button><button id="new">New link</button><button id="cls">Close</button></div>
+</dialog>
 
 <script>
 {
@@ -85,7 +109,7 @@ const $ = id => document.getElementById(id);
 const MOTION = 9;        // average brightness change (0-255) that counts as movement
 const MAX_WAIT = 5;      // frames to wait for a steady shot before sending anyway
 const MIN_DETAIL = 3;    // below this the frame is blank (table, wall, lens covered)
-const LONG_EDGE = 1280;  // pixels sent to the model
+const LONG_EDGE = 1920;  // pixels sent to the model
 const CHECK_MODEL = 'claude-haiku-5-5';  // same cheap model, told to think harder
 const PRICE = {          // dollars per million tokens: [input, output]
   'claude-haiku-5-5': [0.10, 0.50],
@@ -94,14 +118,14 @@ const PRICE = {          // dollars per million tokens: [input, output]
 };
 
 // ---------- Settings ----------
-let cfg = {key: '', model: 'claude-haiku-5-5', every: 1000, cap: 0.25};
+let cfg = {key: '', model: 'claude-haiku-5-5', every: 1000, cap: 0.25, cam: '', turn: 0, share: null};
 try { Object.assign(cfg, JSON.parse(localStorage.getItem('mathlens') || '{}')); } catch {}
 const saveCfg = () => { try { localStorage.setItem('mathlens', JSON.stringify(cfg)); } catch {} };
 
 // ---------- State ----------
 let stream = null, paused = false, busy = false, armed = true, waited = 0;
 let prev = null, holdUntil = 0, scans = 0, spent = 0, budgetFrom = 0, timer = 0, lock = null;
-const cards = [];
+const cards = [], VIEW = location.hash.startsWith('#view=');
 
 const status = (text, cls = '') => { $('status').textContent = text; $('status').className = cls; };
 const setPaused = p => { paused = p; $('pause').textContent = p ? 'Resume' : 'Pause'; };
@@ -113,25 +137,39 @@ async function startCamera() {
   }
   try {
     stream?.getTracks().forEach(t => t.stop());
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}, height: {ideal: 1080}}
-    });
+    const open = which => navigator.mediaDevices.getUserMedia({audio: false, video: {...which, width: {ideal: 1920}, height: {ideal: 1080}}});
+    const auto = {facingMode: {ideal: 'environment'}};
+    stream = await (cfg.cam ? open({deviceId: {exact: cfg.cam}}).catch(e => {
+      if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') return open(auto);   // unplugged: use another camera
+      throw e;
+    }) : open(auto));
+    const track = stream.getVideoTracks()[0];
+    if (track.getCapabilities?.().focusMode?.includes('continuous')) track.applyConstraints({advanced: [{focusMode: 'continuous'}]}).catch(() => {});
     $('v').srcObject = stream;
     await $('v').play().catch(() => {});
     $('torch').hidden = !stream.getVideoTracks()[0].getCapabilities?.().torch;
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
-    prev = null; armed = true;
+    prev = null; armed = true; listCameras();
   } catch (e) {
-    status(e.name === 'NotAllowedError' ? 'Camera blocked. Allow it in browser settings and reload.' : 'Camera error: ' + e.message, 'err');
+    status(e.name === 'NotAllowedError' ? 'Camera blocked. Allow it in browser settings and reload.' : e.name === 'NotReadableError' ? 'Camera is in use. Close other apps using it, then reload.' : e.name === 'NotFoundError' ? 'No camera found. Plug one in and reload.' : 'Camera error: ' + e.message, 'err');
   }
 }
+
+// Names only show up after camera access is allowed
+async function listCameras() {
+  const all = await navigator.mediaDevices?.enumerateDevices().catch(() => []) || [];
+  const pick = $('dlg').open && $('camera').options.length ? $('camera').value : cfg.cam;
+  const cams = all.filter(d => d.kind === 'videoinput' && d.deviceId);
+  $('camera').replaceChildren(new Option('Automatic', ''), ...cams.map((d, i) => new Option(d.label || 'Camera ' + (i + 1), d.deviceId)));
+  $('camera').value = cams.some(d => d.deviceId === pick) ? pick : '';
+}
+navigator.mediaDevices?.addEventListener?.('devicechange', listCameras);
 
 // Only the part of the frame visible on screen is used
 function grab(canvas, longEdge) {
   const v = $('v'), r = v.clientWidth / v.clientHeight;
   let w = v.videoWidth, h = v.videoHeight;
-  if (w / h > r) w = h * r; else h = w / r;
+  if (getComputedStyle(v).objectFit !== 'contain') { if (w / h > r) w = h * r; else h = w / r; }
   const k = Math.min(1, longEdge / Math.max(w, h));
   canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
   const g = canvas.getContext('2d', {willReadFrequently: true});
@@ -158,7 +196,7 @@ function diff(a, b) {
 
 function tick() {
   timer = setTimeout(tick, +cfg.every);
-  if (paused || document.hidden || !stream || !$('v').videoWidth || $('dlg').open) return;
+  if (paused || document.hidden || !stream || !$('v').videoWidth || $('dlg').open || $('sh').open) return;
   const sig = signature(), moved = diff(prev, sig) > MOTION;
   prev = sig;
   if (moved) armed = true;                    // the view changed, so there may be a new problem
@@ -339,7 +377,9 @@ function verify(c) {
 // ---------- Model call ----------
 const PROMPT = `Find every math problem that is clearly visible in this camera frame and solve it.
 Expect high school math through precalculus: integers, fractions, decimals and percentages; linear systems, quadratics and inequalities; functions, graphs, inverses and compositions; polynomials and factoring; rational expressions, radicals and rational exponents; exponents and logarithms; area, volume, coordinate geometry and trig. Solve other math too, including word problems. Ignore plain text, page numbers, prices, dates and anything that asks for nothing to be worked out. If there is no math problem, return an empty list.
-Copy each problem exactly as written. If part of it is cut off, blurry or ambiguous, set readable to false, say what is unclear in note, and do not guess the missing part. Leave answer empty if it can't be solved without guessing. If someone has already written an answer, solve it independently and say in note whether theirs is right.
+First check that the writing is the right way up. If the photo is sideways or upside down, set upright to false and return no problems. A slight tilt is fine.
+Directions decide what counts as an answer, so look for them before solving. They may be next to the problem, above a group ("For 1-8, factor completely"), or at the top of the page, and one set can cover many problems. Copy the ones that apply into directions for each problem, and do exactly what they say: solve, factor, simplify, expand, evaluate, graph, round, give a certain form or interval. Directions beat the general rules below. If a problem has more than one part, answer every part. If no directions are visible, leave directions empty, do the most likely task (solve an equation, simplify an expression) and say in note what you assumed.
+Copy each problem exactly as written, without its directions. If part of it is cut off, blurry or ambiguous, set readable to false, say what is unclear in note, and do not guess the missing part. Leave answer empty if it can't be solved without guessing. If someone has already written an answer, solve it independently and say in note whether theirs is right.
 Work the steps before giving the answer and check the result. Use at most 6 steps, each one short line.
 Follow these rules:
 - Give exact simplified answers (fractions, radicals, pi, logs), and add a decimal only if the problem asks for one or it is a word problem.
@@ -359,16 +399,17 @@ Fill in check so a calculator can test your answer. Copy given from the printed 
 Use "" for low and high, and empty lists, when they don't apply.`;
 
 const str = {type: 'string'};
-const SCHEMA = {type: 'object', additionalProperties: false, required: ['already_solved', 'problems'], properties: {already_solved: {type: 'array', items: {type: 'integer'}}, problems: {type: 'array', items: {
-  type: 'object', additionalProperties: false, required: ['problem', 'readable', 'steps', 'answer', 'note', 'check'],
-  properties: {problem: str, readable: {type: 'boolean'}, steps: {type: 'array', items: str}, answer: str, note: str, check: {
+const SCHEMA = {type: 'object', additionalProperties: false, required: ['upright', 'already_solved', 'problems'], properties: {upright: {type: 'boolean'}, already_solved: {type: 'array', items: {type: 'integer'}}, problems: {type: 'array', items: {
+  type: 'object', additionalProperties: false, required: ['directions', 'problem', 'readable', 'steps', 'answer', 'note', 'check'],
+  properties: {directions: str, problem: str, readable: {type: 'boolean'}, steps: {type: 'array', items: str}, answer: str, note: str, check: {
     type: 'object', additionalProperties: false, required: ['kind', 'given', 'answer', 'low', 'high'],
     properties: {kind: {type: 'string', enum: ['solve', 'inequality', 'equal', 'setup', 'none']},
       given: {type: 'array', items: str}, answer: {type: 'array', items: str}, low: str, high: str}
   }}
 }}}};
 
-async function ask(image, model, effort, extra = '') {
+const ask = (image, model, effort, extra = '') => call(image, model, effort, PROMPT + extra, SCHEMA);
+async function call(image, model, effort, text, schema) {
   const abort = new AbortController(), t = setTimeout(() => abort.abort(), 90000);
   try {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
@@ -379,10 +420,10 @@ async function ask(image, model, effort, extra = '') {
       },
       body: JSON.stringify({
         model, max_tokens: 8000,
-        output_config: {effort, format: {type: 'json_schema', schema: SCHEMA}},
+        output_config: {effort, format: {type: 'json_schema', schema}},
         messages: [{role: 'user', content: [
           {type: 'image', source: {type: 'base64', media_type: 'image/jpeg', data: image}},
-          {type: 'text', text: PROMPT + extra}
+          {type: 'text', text}
         ]}]
       })
     });
@@ -412,16 +453,26 @@ async function scan() {
   }
   busy = true; armed = false; waited = 0;
   status('Solving', 'busy');
-  grab(big, LONG_EDGE);
-  const image = big.toDataURL('image/jpeg', .85).split(',')[1];
   try {
+    const src = await sharpest(), t = tilt(src);
+    if (t !== null) setTurn(t + 90 * Math.round((cfg.turn - t) / 90));   // same way up as last time, tilt corrected
+    if (!sure) { status('Checking which way is up', 'busy'); sure = await findUp(src) > 0; status('Solving', 'busy'); }
+    let image = jpeg(turned(src, cfg.turn, 2400));
     const known = cards.filter(c => c.readable && c.answer && c.test.ok !== false).slice(0, 15);
-    const out = await ask(image, cfg.model, 'low', known.length ? `
+    const extra = known.length ? `
 
-These are already solved. If one is in the photo and matches exactly (every number, sign and exponent), put its number in already_solved and leave it out of problems. If anything differs, treat it as new.
-` + known.map((c, i) => `${i + 1}. ${c.problem}`).join('\n') : '\n\nLeave already_solved empty.');
+These are already solved. If one is in the photo and matches exactly (every number, sign and exponent), put its number in already_solved and leave it out of problems. If anything differs, including the directions, treat it as new.
+` + known.map((c, i) => `${i + 1}. ${c.directions ? c.directions + ': ' : ''}${c.problem}`).join('\n') : '\n\nLeave already_solved empty.';
+    let out = await ask(image, cfg.model, 'low', extra);
+    if (!out.upright) {                        // the camera was turned since last time: fix it and look again
+      const was = cfg.turn;
+      status('Turning the photo', 'busy'); await findUp(src);
+      if (cfg.turn !== was) { image = jpeg(turned(src, cfg.turn, 2400)); out = await ask(image, cfg.model, 'low', extra); }
+    }
     const found = out.problems, old = known.filter((c, i) => out.already_solved.includes(i + 1));
-    cards.sort((a, b) => old.includes(b) - old.includes(a)); render();
+    sure = found.length + old.length > 0 && found.every(p => p.readable);
+    if (old.length && !old.includes(cards[0])) old.slice().reverse().forEach(c => c.t = nextStamp());
+    cards.sort((a, b) => b.t - a.t); render();
     found.slice().reverse().forEach(p => add(p, image));
     status(found.length ? `Solved ${found.length}` : old.length ? 'Already solved' : 'No math in view');
     if (found.length) navigator.vibrate?.(40);
@@ -429,14 +480,115 @@ These are already solved. If one is in the photo and matches exactly (every numb
   busy = false;
 }
 
+// Takes 4 quick frames and keeps the sharpest, which helps with webcams and shaky hands
+const keep = document.createElement('canvas');
+async function sharpest() {
+  let best = -1;
+  for (let k = 0; k < 4; k++) {
+    if (k) await new Promise(ok => setTimeout(ok, 90));
+    const d = grab(big, LONG_EDGE).getImageData(0, 0, big.width, big.height).data, w = big.width * 4;
+    let sum = 0;
+    for (let y = 1; y < big.height - 1; y += 2) for (let i = y * w + 5; i < (y + 1) * w - 4; i += 8) {
+      const e = 4 * d[i] - d[i-4] - d[i+4] - d[i-w] - d[i+w]; sum += e * e; }
+    if (sum > best) { best = sum; keep.width = big.width; keep.height = big.height; keep.getContext('2d').drawImage(big, 0, 0); }
+  }
+  return keep;
+}
+
+// ---------- Any angle: straighten the photo before sending it ----------
+// The phone or PC works out the tilt for free. That leaves four ways up, and the model picks the right one
+// from a small sheet showing all four. The answer is remembered, so this is normally paid for once.
+let sure = false;                              // is cfg.turn known to be the right way up?
+const wrap = d => ((d + 180) % 360 + 360) % 360 - 180;
+
+function turned(src, deg, edge) {
+  const a = deg * Math.PI / 180, c = Math.abs(Math.cos(a)), n = Math.abs(Math.sin(a)), o = document.createElement('canvas');
+  const w = src.width * c + src.height * n, h = src.width * n + src.height * c, k = Math.min(1, edge / Math.max(w, h));
+  o.width = Math.round(w * k); o.height = Math.round(h * k);
+  const g = o.getContext('2d', {willReadFrequently: true});
+  g.fillStyle = '#808080'; g.fillRect(0, 0, o.width, o.height);
+  g.translate(o.width / 2, o.height / 2); g.rotate(a); g.scale(k, k);
+  g.drawImage(src, -src.width / 2, -src.height / 2);
+  return o;
+}
+const jpeg = c => c.toDataURL('image/jpeg', .9).split(',')[1];
+
+// Finds the rotation (-45 to 45) that makes lines of writing level. null = can't tell.
+function tilt(src) {
+  const c = turned(src, 0, 640), w = c.width, h = c.height, d = c.getContext('2d').getImageData(0, 0, w, h).data;
+  const R = Math.min(w, h) / 2 - 3, pts = [];
+  const lum = i => d[i] * .3 + d[i+1] * .59 + d[i+2] * .11;
+  for (let y = 3; y < h - 3; y++) for (let x = 3; x < w - 3; x++) {
+    const p = x - w / 2, q = y - h / 2; if (p * p + q * q > R * R) continue;
+    const i = (y * w + x) * 4, m = (lum(i - 12) + lum(i + 12) + lum(i - 12 * w) + lum(i + 12 * w)) / 4;
+    const ink = m - lum(i); if (ink > 18) pts.push(p, q, Math.min(ink, 60));
+  }
+  if (pts.length < 450) return null;
+  const N = Math.ceil(R) * 2 + 4, score = deg => {
+    const a = deg * Math.PI / 180, s = Math.sin(a), k = Math.cos(a), row = new Float64Array(N);
+    for (let i = 0; i < pts.length; i += 3) { const y = pts[i] * s + pts[i+1] * k + N / 2, f = Math.floor(y); row[f] += pts[i+2] * (f + 1 - y); row[f+1] += pts[i+2] * (y - f); }
+    let t = 0; for (let i = 2; i < N; i++) t += (row[i] - row[i-2]) ** 2; return t;
+  };
+  const all = []; let top = -1, at = 0;
+  for (let a = -45; a < 45; a++) { const v = score(a); all.push(v); if (v > top) { top = v; at = a; } }
+  if (top < 1.5 * all.sort((a, b) => a - b)[45]) return null;
+  const mid = at;
+  for (let a = mid - 1; a <= mid + 1; a += .25) { const v = score(a); if (v > top) { top = v; at = a; } }
+  return at;
+}
+
+function setTurn(deg) { cfg.turn = Math.abs(wrap(deg)) < 1.5 ? 0 : wrap(deg); saveCfg(); showTurn(); }
+function showTurn() {                          // turn the preview too, so you see what gets sent
+  const v = $('v'), a = cfg.turn * Math.PI / 180, c = Math.abs(Math.cos(a)), n = Math.abs(Math.sin(a));
+  const W = v.clientWidth, H = v.clientHeight; if (!v.videoWidth || !W) return;
+  let k;
+  if (getComputedStyle(v).objectFit === 'contain') {
+    const f = Math.min(W / v.videoWidth, H / v.videoHeight), w = v.videoWidth * f, h = v.videoHeight * f;
+    k = Math.min(W / (w * c + h * n), H / (w * n + h * c));
+  } else k = Math.min(W / (W * c + H * n), H / (W * n + H * c));
+  v.style.transform = cfg.turn ? `rotate(${cfg.turn}deg) scale(${k})` : '';
+}
+$('v').addEventListener('loadedmetadata', showTurn); addEventListener('resize', showTurn);
+
+async function findUp(src) {
+  const S = 760, sheet = document.createElement('canvas'), g = sheet.getContext('2d');
+  sheet.width = sheet.height = S * 2; g.fillStyle = '#fff'; g.fillRect(0, 0, S * 2, S * 2);
+  for (let i = 0; i < 4; i++) {
+    const t = turned(src, cfg.turn + 90 * i, S - 70), x = i % 2 * S, y = (i >> 1) * S;
+    g.drawImage(t, x + (S - t.width) / 2, y + 50 + (S - 60 - t.height) / 2);
+    g.fillStyle = '#d00000'; g.font = 'bold 40px sans-serif'; g.fillText('View ' + (i + 1), x + 16, y + 40);
+    g.strokeRect(x, y, S, S);
+  }
+  const {best} = await call(jpeg(sheet), cfg.model, 'low',
+    'These are four copies of one photo, each turned a further quarter turn. In which view is the writing the right way up, so it reads normally from left to right? Judge by letters and digits, and remember that 6 and 9 swap when upside down. Set best to 1, 2, 3 or 4, or to 0 if there is no writing.',
+    {type: 'object', additionalProperties: false, required: ['best'], properties: {best: {type: 'integer', enum: [0, 1, 2, 3, 4]}}});
+  if (best > 1) setTurn(cfg.turn + 90 * (best - 1));
+  return best;
+}
+
 // ---------- Results ----------
 const norm = s => s.replace(/\\(left|right|,|;|!|quad)|[\s${}]/g, '').toLowerCase();
 
+const idOf = p => norm(p.directions + '|' + p.problem);
+// Equal to the original but still a sum? Then it isn't factored.
+function test(p) {
+  const t = verify(p.check);
+  if (t.ok && /\bfactor/i.test(p.directions) && p.check.kind === 'equal') {
+    let depth = 0, sum = false;
+    [...p.check.answer[0].replace(/\s/g, '')].forEach((ch, i, a) => { if (ch === '(') depth++; else if (ch === ')') depth--; else if (!depth && i && '+-'.includes(ch) && !'*/^'.includes(a[i-1])) sum = true; });
+    if (sum) return {ok: null, why: "Equal to the original, but it doesn't look factored."};
+  }
+  return t;
+}
+
+let stamp = 0;                                 // newest card gets the highest number
+const nextStamp = () => stamp = Math.max(Date.now(), stamp + 1);
+
 function add(p, image) {
-  const id = norm(p.problem), i = cards.findIndex(c => c.id === id);
+  const id = idOf(p), i = cards.findIndex(c => c.id === id);
   if (i >= 0 && (cards[i].checked || !p.readable)) return;   // don't replace a better result
-  if (i >= 0) cards.splice(i, 1);
-  const c = {...p, id, image, test: verify(p.check)};
+  const uid = i >= 0 ? cards.splice(i, 1)[0].uid : crypto.randomUUID();
+  const c = {...p, id, uid, t: nextStamp(), image, test: test(p)};
   cards.unshift(c);
   cards.length = Math.min(cards.length, 30);
   render();
@@ -460,13 +612,14 @@ function render() {
   $('empty').hidden = cards.length > 0;
   $('list').replaceChildren(...cards.map(c => {
     const a = el('article');
+    if (c.directions) a.append(el('div', 'dir', c.directions));
     a.append(el('div', 'q', c.problem));
     if (!c.readable) a.append(el('p', 'warn', 'Not fully readable. Get closer and rescan.'));
     if (c.answer) a.append(el('div', 'a', c.answer));
     if (c.answer) {
       const t = c.test;
       if (t.ok === false) a.append(el('p', 'warn', c.checking ? `Failed the math check. ${t.why} Solving again.` : `Don't trust this one. ${t.why}`));
-      else a.append(el('p', t.ok ? 'good' : 'note', t.setup ? 'Arithmetic checked. The setup is not, so read the steps.' : t.ok ? 'Math checked. ' + t.why : 'Not checked by math.'));
+      else a.append(el('p', t.ok ? 'good' : 'note', t.setup ? 'Arithmetic checked. The setup is not, so read the steps.' : t.ok ? 'Math checked. ' + t.why : t.why || 'Not checked by math.'));
     }
     if (c.note) a.append(el('p', 'note', c.note));
     if (c.steps.length) {
@@ -476,53 +629,174 @@ function render() {
       d.append(el('summary', '', 'Steps'), ol); a.append(d);
     }
     if (c.checked) a.append(el('p', 'note', c.checked));
-    else {
+    else if (c.image) {
       const b = el('button', 'chk', c.checking ? 'Checking' : 'Double-check');
       b.disabled = !!c.checking; b.onclick = () => check(c); a.append(b);
     }
     return a;
   }));
+  if (!VIEW) { saveCards(); sync(); }
 }
 
 async function check(c) {
   c.checking = true; render();
   try {
     const {problems: [p]} = await ask(c.image, CHECK_MODEL, 'high',
-      `\n\nReturn only the one problem that an earlier, less careful reading copied as: ${c.problem}\nRe-read it from the image, since that copy may be wrong. Leave already_solved empty.`);
+      `\n\nReturn only the one problem that an earlier, less careful reading copied as: ${c.directions ? c.directions + ': ' : ''}${c.problem}\nRe-read it from the image, since that copy may be wrong. Leave already_solved empty.`);
     if (!p) throw new Error('Could not find that problem in the photo.');
     const old = c.answer;
-    Object.assign(c, p, {id: norm(p.problem), test: verify(p.check)});
+    Object.assign(c, p, {id: idOf(p), test: test(p)});
     c.checked = norm(old) === norm(p.answer) ? 'Double-checked: same answer.' : 'Double-checked: replaced the earlier answer, ' + (old || 'none') + '.';
   } catch (e) { failed(e); }
   c.checking = false; render();
 }
 
+// ---------- Answer page: the same answers on any device ----------
+// Answers go through ntfy.sh, a free message relay. They are encrypted here first. The key sits after the # in the
+// private link, which browsers never send to a server, so the relay only sees scrambled text.
+const RELAY = 'https://ntfy.sh/';
+const b64 = b => { let t = ''; for (const x of new Uint8Array(b)) t += String.fromCharCode(x); return btoa(t); };
+const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+const urlSafe = t => t.replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''), fromSafe = t => t.replace(/-/g, '+').replace(/_/g, '/');
+const pipe = (data, via) => new Response(new Blob([data]).stream().pipeThrough(via)).arrayBuffer();
+const secret = k => crypto.subtle.importKey('raw', unb64(fromSafe(k)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function seal(obj, k) {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), body = await pipe(new TextEncoder().encode(JSON.stringify(obj)), new CompressionStream('deflate-raw'));
+  const c = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, await secret(k), body)), out = new Uint8Array(12 + c.length);
+  out.set(iv); out.set(c, 12); return b64(out);
+}
+async function unseal(text, k) {
+  const d = unb64(text), body = await crypto.subtle.decrypt({name: 'AES-GCM', iv: d.slice(0, 12)}, await secret(k), d.slice(12));
+  return JSON.parse(new TextDecoder().decode(await pipe(body, new DecompressionStream('deflate-raw'))));
+}
+const slim = c => ({uid: c.uid, t: c.t, directions: c.directions, problem: c.problem, readable: c.readable, steps: c.steps, answer: c.answer,
+  note: c.note, test: c.test, checked: c.checked, checking: !!c.checking && c.test.ok === false});
+const saveCards = () => { try { localStorage.setItem('mathlens-cards', JSON.stringify(cards.map(slim))); } catch {} };
+
+// Scanner side: send whatever changed
+const sent = new Map(); let sending = false, syncTimer = 0, cleared = 0;
+function sync(wait = 300) { if (cfg.share) { clearTimeout(syncTimer); syncTimer = setTimeout(push, wait); } }
+async function push() {
+  if (sending || !cfg.share) return;
+  sending = true; let again = 0;
+  const {topic, key} = cfg.share;
+  try {
+    const post = async body => {
+      const res = await fetch(RELAY + topic, {method: 'POST', body});
+      if (!res.ok) throw Object.assign(new Error('relay'), {code: res.status});
+    };
+    if (cleared) { const at = cleared; await post(await seal({clear: at}, key)); if (cleared === at) cleared = 0; }
+    const todo = cards.map(c => ({c: slim(c), j: JSON.stringify(slim(c))})).filter(x => sent.get(x.c.uid) !== x.j);
+    while (todo.length) {                      // one message holds about 4 KB
+      let n = 0, body = '';
+      while (n < todo.length) {
+        const s = await seal({u: Date.now(), put: todo.slice(0, n + 1).map(x => x.c)}, key);
+        if (s.length > 4000) break; body = s; n++;
+      }
+      if (!n) { const x = todo[0]; n = 1; body = await seal({u: Date.now(), put: [{...x.c, steps: ['Too long to send. Open the scanner page for the steps.']}]}, key); }
+      if (body.length <= 4000) await post(body);
+      if (cfg.share?.topic !== topic) break;
+      todo.splice(0, n).forEach(x => sent.set(x.c.uid, x.j));
+    }
+    $('share').textContent = 'Answer page';
+  } catch (e) { again = e.code === 429 ? 60000 : 10000; $('share').textContent = 'Answer page (offline)'; }
+  sending = false;
+  if (again) sync(again); else if (cleared || cards.some(c => sent.get(c.uid) !== JSON.stringify(slim(c)))) sync();
+}
+const shareUrl = () => location.href.split('#')[0] + '#view=' + cfg.share.topic + '.' + cfg.share.key;
+function newShare() {
+  const rnd = n => urlSafe(b64(crypto.getRandomValues(new Uint8Array(n))));
+  cfg.share = {topic: 'mathlens-' + rnd(18), key: rnd(32)}; saveCfg(); sent.clear(); cleared = 0; sync(0);
+}
+async function openShare() {
+  if (!cfg.share) newShare();
+  $('url').value = shareUrl();
+  if (!$('sh').open) $('sh').showModal();
+  if (!window.qrcode) await new Promise(ok => {
+    const e = document.createElement('script'); e.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js';
+    e.integrity = 'sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k'; e.crossOrigin = 'anonymous';
+    e.onload = e.onerror = ok; document.head.append(e);
+  });
+  $('qr').hidden = !window.qrcode; if (!window.qrcode) return;
+  const q = qrcode(0, 'M'); q.addData(shareUrl()); q.make();
+  const n = q.getModuleCount(), z = 6, g = $('qr').getContext('2d'); $('qr').width = $('qr').height = (n + 8) * z;
+  g.fillStyle = '#fff'; g.fillRect(0, 0, (n + 8) * z, (n + 8) * z); g.fillStyle = '#000';
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) g.fillRect((x + 4) * z, (y + 4) * z, z, z);
+}
+
+// Reader side: this same page, opened with #view= in the address
+function startView() {
+  const [topic, key] = location.hash.slice(6).split('.'), store = 'mathlens-view-' + topic; let seenAt = {};
+  let es = null, wipe = 0, queue = Promise.resolve();
+  document.body.className = 'view'; document.title = 'Math answers';
+  $('empty').textContent = 'Waiting for the first answer. Keep the scanner page open on the other device.';
+  const say = t => $('cost').textContent = t;
+  try { const o = JSON.parse(localStorage.getItem(store) || '{}'); wipe = o.wipe || 0; seenAt = o.seenAt || {}; cards.push(...o.cards || []); } catch {}
+  const apply = m => {
+    if (m.clear) { wipe = Math.max(wipe, m.clear); for (let i = cards.length; i--;) if (cards[i].t <= wipe) cards.splice(i, 1); }
+    for (const c of m.put || []) {
+      if (c.t <= wipe || (seenAt[c.uid] || 0) > m.u) continue;
+      seenAt[c.uid] = m.u;
+      const i = cards.findIndex(x => x.uid === c.uid);
+      if (i >= 0) cards[i] = {...c, open: cards[i].open}; else cards.push(c);
+    }
+    cards.sort((a, b) => b.t - a.t); cards.length = Math.min(cards.length, 30);
+    try { localStorage.setItem(store, JSON.stringify({wipe, cards, seenAt})); } catch {}
+    render();
+  };
+  const connect = () => {
+    es?.close(); say('Connecting');
+    es = new EventSource(RELAY + topic + '/sse?since=all');
+    es.onopen = () => say('Live');
+    es.onmessage = e => { queue = queue.then(async () => apply(await unseal(JSON.parse(e.data).message, key))).catch(() => {}); };
+    es.onerror = () => { say('Reconnecting'); if (es.readyState === 2) setTimeout(connect, 10000); };
+  };
+  const awake = () => navigator.wakeLock?.request('screen').catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { connect(); awake(); } });
+  render(); connect(); awake();
+}
+
 // ---------- Controls ----------
+$('share').onclick = openShare;
+$('cls').onclick = () => $('sh').close();
+$('new').onclick = () => { newShare(); openShare(); };
+$('opn').onclick = () => open(shareUrl(), 'answers', 'popup,width=480,height=820');
+$('cpy').onclick = async () => { try { await navigator.clipboard.writeText(shareUrl()); $('cpy').textContent = 'Copied'; } catch { $('url').select(); } };
+addEventListener('hashchange', () => location.reload());
 function openSettings() {
   $('key').value = cfg.key; $('model').value = cfg.model; $('every').value = cfg.every; $('cap').value = cfg.cap;
+  $('camera').replaceChildren(); listCameras();
+  $('res').textContent = $('v').videoWidth ? `Running at ${$('v').videoWidth} x ${$('v').videoHeight}. Aim for 1920 x 1080 or more.` : '';
   if (!$('dlg').open) $('dlg').showModal();
 }
 $('f').onsubmit = () => {
-  cfg = {key: $('key').value.trim(), model: $('model').value, every: +$('every').value, cap: +$('cap').value || 0.25};
+  const was = cfg.cam;
+  cfg = {...cfg, key: $('key').value.trim(), model: $('model').value, every: +$('every').value, cap: +$('cap').value || 0.25, cam: $('camera').value};
   saveCfg(); setPaused(false); armed = true; holdUntil = 0; budgetFrom = spent;
-  if (!stream) startCamera();
+  if (!stream || cfg.cam !== was) startCamera();
 };
 $('cfg').onclick = openSettings;
+$('rot').onclick = () => { setTurn(Math.round(cfg.turn / 90) * 90 + 90); sure = true; armed = true; };
 $('scan').onclick = () => scan();
 $('pause').onclick = () => {
   setPaused(!paused);
   if (!paused) { armed = true; holdUntil = 0; if (spent - budgetFrom >= cfg.cap) budgetFrom = spent; }
   status(paused ? 'Paused' : 'Looking for math');
 };
-$('clear').onclick = () => { cards.length = 0; armed = true; render(); };
+$('clear').onclick = () => { cards.length = 0; armed = false; cleared = nextStamp(); sent.clear(); render(); };
 let lit = false;
 $('torch').onclick = () => stream.getVideoTracks()[0].applyConstraints({advanced: [{torch: lit = !lit}]}).catch(() => {});
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && stream && (stream.getVideoTracks()[0].readyState === 'ended' || lock?.released)) startCamera();
+  if (!document.hidden && !VIEW && stream && (stream.getVideoTracks()[0].readyState === 'ended' || lock?.released)) startCamera();
 });
 
-if (cfg.key) startCamera(); else { status('Add your API key to start'); openSettings(); }
-tick();
+if (VIEW) startView();
+else {
+  try { cards.push(...JSON.parse(localStorage.getItem('mathlens-cards') || '[]').map(c => ({...c, checking: false, id: idOf(c)}))); stamp = cards[0]?.t || 0; } catch {}
+  render();                                    // also re-sends everything, since the relay forgets after a while
+  if (cfg.key) startCamera(); else { status('Add your API key to start'); openSettings(); }
+  tick();
+}
 }
 </script>
 </body>
