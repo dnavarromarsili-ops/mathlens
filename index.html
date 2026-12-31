@@ -228,9 +228,13 @@ function compile(src) {
   const sum = () => { let a = prod(); for (;;) {
     if (eat('+')) { const l = a, r = prod(); a = v => l(v) + r(v); }
     else if (eat('-')) { const l = a, r = prod(); a = v => l(v) - r(v); } else return a; } };
-  const prod = () => { let a = neg(); for (;;) {
+  const prod = () => { let a = neg(), divided = false; for (;;) {
     if (eat('*')) { const l = a, r = neg(); a = v => l(v) * r(v); }
-    else if (eat('/')) { const l = a, r = neg(); a = v => l(v) / r(v); } else return a; } };
+    else if (eat('/')) { const l = a, r = neg(); a = v => l(v) / r(v); divided = true; }
+    else if (t[i] !== undefined && /^[\w.(]/.test(t[i])) {       // 5y means 5*y, but 1/2x is ambiguous
+      if (divided) throw new Error('ambiguous');
+      const l = a, r = pow(); a = v => l(v) * r(v);
+    } else return a; } };
   const neg = () => { if (eat('-')) { const a = neg(); return v => -a(v); } eat('+'); return pow(); };
   const pow = () => { const a = atom(); if (!eat('^')) return a; const b = neg(); return v => Math.pow(a(v), b(v)); };
   const atom = () => {
@@ -379,6 +383,7 @@ const PROMPT = `Find every math problem that is clearly visible in this camera f
 Expect high school math through precalculus: integers, fractions, decimals and percentages; linear systems, quadratics and inequalities; functions, graphs, inverses and compositions; polynomials and factoring; rational expressions, radicals and rational exponents; exponents and logarithms; area, volume, coordinate geometry and trig. Solve other math too, including word problems. Ignore plain text, page numbers, prices, dates and anything that asks for nothing to be worked out. If there is no math problem, return an empty list.
 First check that the writing is the right way up. If the photo is sideways or upside down, set upright to false and return no problems. A slight tilt is fine.
 Directions decide what counts as an answer, so look for them before solving. They may be next to the problem, above a group ("For 1-8, factor completely"), or at the top of the page, and one set can cover many problems. Copy the ones that apply into directions for each problem, and do exactly what they say: solve, factor, simplify, expand, evaluate, graph, round, give a certain form or interval. Directions beat the general rules below. If a problem has more than one part, answer every part. If no directions are visible, leave directions empty, do the most likely task (solve an equation, simplify an expression) and say in note what you assumed.
+In directions, write only the instruction itself, such as "Factor completely". If it is partly cut off, write what it most likely says and mention that in note. Cut-off directions alone don't make a problem unreadable. List each problem once.
 Copy each problem exactly as written, without its directions. If part of it is cut off, blurry or ambiguous, set readable to false, say what is unclear in note, and do not guess the missing part. Leave answer empty if it can't be solved without guessing. If someone has already written an answer, solve it independently and say in note whether theirs is right.
 Work the steps before giving the answer and check the result. Use at most 6 steps, each one short line.
 Follow these rules:
@@ -461,7 +466,7 @@ async function scan() {
     const known = cards.filter(c => c.readable && c.answer && c.test.ok !== false).slice(0, 15);
     const extra = known.length ? `
 
-These are already solved. If one is in the photo and matches exactly (every number, sign and exponent), put its number in already_solved and leave it out of problems. If anything differs, including the directions, treat it as new.
+These are already solved. If one is in the photo and matches exactly (every number, sign and exponent), put its number in already_solved and leave it out of problems. If the problem differs, or the directions clearly ask for a different task, treat it as new. Directions that are cut off, missing or worded differently don't make it new.
 ` + known.map((c, i) => `${i + 1}. ${c.directions ? c.directions + ': ' : ''}${c.problem}`).join('\n') : '\n\nLeave already_solved empty.';
     let out = await ask(image, cfg.model, 'low', extra);
     if (!out.upright) {                        // the camera was turned since last time: fix it and look again
@@ -567,9 +572,14 @@ async function findUp(src) {
 }
 
 // ---------- Results ----------
-const norm = s => s.replace(/\\(left|right|,|;|!|quad)|[\s${}]/g, '').toLowerCase();
+const norm = s => (s || '').replace(/^[\s$]*\d+[.)]\s+/, '').replace(/−/g, '-').replace(/\\(left|right|,|;|!|quad|displaystyle)|[\s${}]|\.$/g, '').toLowerCase();
+// What the directions ask for, whatever the exact words
+const TASKS = [/factor/i, /expand|multiply out|\bfoil\b/i, /graph|sketch|plot/i, /simplif|reduce/i, /evaluat|calculat|comput/i, /differentiat|derivative/i, /integrat/i, /inverse/i, /domain|range/i, /solve/i];
+const taskOf = p => TASKS.findIndex(t => t.test(p.directions || ''));
+// Same problem again? The wording of the directions can change between photos, or be cut off, so don't rely on it.
+const same = (a, b) => norm(a.problem) === norm(b.problem) &&
+  (taskOf(a) === taskOf(b) || taskOf(a) < 0 || taskOf(b) < 0 || norm(a.answer) === norm(b.answer));
 
-const idOf = p => norm(p.directions + '|' + p.problem);
 // Equal to the original but still a sum? Then it isn't factored.
 function test(p) {
   const t = verify(p.check);
@@ -585,10 +595,13 @@ let stamp = 0;                                 // newest card gets the highest n
 const nextStamp = () => stamp = Math.max(Date.now(), stamp + 1);
 
 function add(p, image) {
-  const id = idOf(p), i = cards.findIndex(c => c.id === id);
-  if (i >= 0 && (cards[i].checked || !p.readable)) return;   // don't replace a better result
+  const i = cards.findIndex(c => same(c, p)), was = cards[i], result = test(p);
+  if (was && (was.checked || was.checking || !p.readable || was.test.ok && was.readable && !result.ok)) {   // keep the better one, just move it up
+    was.t = nextStamp(); cards.sort((a, b) => b.t - a.t); render(); return;
+  }
+  if (was && taskOf(p) < 0) p = {...p, directions: was.directions};
   const uid = i >= 0 ? cards.splice(i, 1)[0].uid : crypto.randomUUID();
-  const c = {...p, id, uid, t: nextStamp(), image, test: test(p)};
+  const c = {...p, uid, t: nextStamp(), image, test: result};
   cards.unshift(c);
   cards.length = Math.min(cards.length, 30);
   render();
@@ -645,16 +658,31 @@ async function check(c) {
       `\n\nReturn only the one problem that an earlier, less careful reading copied as: ${c.directions ? c.directions + ': ' : ''}${c.problem}\nRe-read it from the image, since that copy may be wrong. Leave already_solved empty.`);
     if (!p) throw new Error('Could not find that problem in the photo.');
     const old = c.answer;
-    Object.assign(c, p, {id: idOf(p), test: test(p)});
+    Object.assign(c, p, {test: test(p)});
     c.checked = norm(old) === norm(p.answer) ? 'Double-checked: same answer.' : 'Double-checked: replaced the earlier answer, ' + (old || 'none') + '.';
   } catch (e) { failed(e); }
   c.checking = false; render();
 }
 
 // ---------- Answer page: the same answers on any device ----------
-// Answers go through ntfy.sh, a free message relay. They are encrypted here first. The key sits after the # in the
-// private link, which browsers never send to a server, so the relay only sees scrambled text.
-const RELAY = 'https://ntfy.sh/';
+// Answers go through free public MQTT message servers, which keep the latest copy for devices that open late.
+// They are encrypted here first. The key sits after the # in the private link, which browsers never send to a server,
+// so the message servers only see scrambled text. Two are used in case one is down.
+const RELAYS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
+const loadScript = (src, integrity) => new Promise(ok => {
+  const e = document.createElement('script'); Object.assign(e, {src, integrity, crossOrigin: 'anonymous', onload: ok, onerror: ok}); document.head.append(e);
+});
+let lib = null;
+async function dial(onconnect, onchange) {
+  if (!window.mqtt) await (lib ||= loadScript('https://cdn.jsdelivr.net/npm/mqtt@5.10.4/dist/mqtt.min.js', 'sha384-Bi12oAdYr14AFkifhhBlMiJVpDvueq9uEXPV1B+vtGzvngGIdSIi/k4kDG+YDnyY'));
+  if (!window.mqtt) { lib = null; throw new Error('offline'); }
+  return RELAYS.map(url => {
+    const m = mqtt.connect(url, {clientId: 'ml' + b64(crypto.getRandomValues(new Uint8Array(12))).replace(/\W/g, ''), clean: true, reconnectPeriod: 4000, connectTimeout: 10000, keepalive: 30});
+    m.on('connect', () => { onconnect(m); onchange(); }); m.on('close', onchange); m.on('error', () => {});
+    return m;
+  });
+}
+const room = topic => 'mathlens/' + topic;
 const b64 = b => { let t = ''; for (const x of new Uint8Array(b)) t += String.fromCharCode(x); return btoa(t); };
 const unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
 const urlSafe = t => t.replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, ''), fromSafe = t => t.replace(/-/g, '+').replace(/_/g, '/');
@@ -673,50 +701,37 @@ const slim = c => ({uid: c.uid, t: c.t, directions: c.directions, problem: c.pro
   note: c.note, test: c.test, checked: c.checked, checking: !!c.checking && c.test.ok === false});
 const saveCards = () => { try { localStorage.setItem('mathlens-cards', JSON.stringify(cards.map(slim))); } catch {} };
 
-// Scanner side: send whatever changed
-const sent = new Map(); let sending = false, syncTimer = 0, cleared = 0;
+// Scanner side: send the whole list whenever it changes
+let links = null, dialing = false, syncTimer = 0, lastSent = '', lastBody = '';
+const showLink = () => { $('share').textContent = links?.some(m => m.connected) ? 'Answer page' : 'Answer page (offline)'; };
 function sync(wait = 300) { if (cfg.share) { clearTimeout(syncTimer); syncTimer = setTimeout(push, wait); } }
+const send = m => m.publish(room(cfg.share.topic), lastBody, {retain: true, qos: 1});
 async function push() {
-  if (sending || !cfg.share) return;
-  sending = true; let again = 0;
-  const {topic, key} = cfg.share;
-  try {
-    const post = async body => {
-      const res = await fetch(RELAY + topic, {method: 'POST', body});
-      if (!res.ok) throw Object.assign(new Error('relay'), {code: res.status});
-    };
-    if (cleared) { const at = cleared; await post(await seal({clear: at}, key)); if (cleared === at) cleared = 0; }
-    const todo = cards.map(c => ({c: slim(c), j: JSON.stringify(slim(c))})).filter(x => sent.get(x.c.uid) !== x.j);
-    while (todo.length) {                      // one message holds about 4 KB
-      let n = 0, body = '';
-      while (n < todo.length) {
-        const s = await seal({u: Date.now(), put: todo.slice(0, n + 1).map(x => x.c)}, key);
-        if (s.length > 4000) break; body = s; n++;
-      }
-      if (!n) { const x = todo[0]; n = 1; body = await seal({u: Date.now(), put: [{...x.c, steps: ['Too long to send. Open the scanner page for the steps.']}]}, key); }
-      if (body.length <= 4000) await post(body);
-      if (cfg.share?.topic !== topic) break;
-      todo.splice(0, n).forEach(x => sent.set(x.c.uid, x.j));
-    }
-    $('share').textContent = 'Answer page';
-  } catch (e) { again = e.code === 429 ? 60000 : 10000; $('share').textContent = 'Answer page (offline)'; }
-  sending = false;
-  if (again) sync(again); else if (cleared || cards.some(c => sent.get(c.uid) !== JSON.stringify(slim(c)))) sync();
+  if (!cfg.share) return;
+  const {topic, key} = cfg.share, now = topic + JSON.stringify(cards.map(slim));
+  if (now !== lastSent) {
+    const body = await seal({u: Date.now(), cards: cards.map(slim)}, key);
+    if (cfg.share.topic !== topic) return sync();
+    lastSent = now; lastBody = body;
+    links?.filter(m => m.connected).forEach(send);
+  }
+  if (!links && !dialing) {
+    dialing = true;
+    try { links = await dial(send, showLink); } catch { sync(10000); }
+    dialing = false; showLink();
+  }
 }
 const shareUrl = () => location.href.split('#')[0] + '#view=' + cfg.share.topic + '.' + cfg.share.key;
 function newShare() {
   const rnd = n => urlSafe(b64(crypto.getRandomValues(new Uint8Array(n))));
-  cfg.share = {topic: 'mathlens-' + rnd(18), key: rnd(32)}; saveCfg(); sent.clear(); cleared = 0; sync(0);
+  if (cfg.share) links?.forEach(m => m.connected && m.publish(room(cfg.share.topic), '', {retain: true}));   // wipe the old page's copy
+  cfg.share = {topic: 'mathlens-' + rnd(18), key: rnd(32)}; saveCfg(); sync(0);
 }
 async function openShare() {
   if (!cfg.share) newShare();
   $('url').value = shareUrl();
   if (!$('sh').open) $('sh').showModal();
-  if (!window.qrcode) await new Promise(ok => {
-    const e = document.createElement('script'); e.src = 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js';
-    e.integrity = 'sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k'; e.crossOrigin = 'anonymous';
-    e.onload = e.onerror = ok; document.head.append(e);
-  });
+  if (!window.qrcode) await loadScript('https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js', 'sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k');
   $('qr').hidden = !window.qrcode; if (!window.qrcode) return;
   const q = qrcode(0, 'M'); q.addData(shareUrl()); q.make();
   const n = q.getModuleCount(), z = 6, g = $('qr').getContext('2d'); $('qr').width = $('qr').height = (n + 8) * z;
@@ -726,30 +741,28 @@ async function openShare() {
 
 // Reader side: this same page, opened with #view= in the address
 function startView() {
-  const [topic, key] = location.hash.slice(6).split('.'), store = 'mathlens-view-' + topic; let seenAt = {};
-  let es = null, wipe = 0, queue = Promise.resolve();
+  const [topic, key] = location.hash.slice(6).split('.'), store = 'mathlens-view2-' + topic;
+  let links = [], last = 0, attempt = 0;
   document.body.className = 'view'; document.title = 'Math answers';
   $('empty').textContent = 'Waiting for the first answer. Keep the scanner page open on the other device.';
   const say = t => $('cost').textContent = t;
-  try { const o = JSON.parse(localStorage.getItem(store) || '{}'); wipe = o.wipe || 0; seenAt = o.seenAt || {}; cards.push(...o.cards || []); } catch {}
+  try { const o = JSON.parse(localStorage.getItem(store) || '{}'); last = o.u || 0; cards.push(...o.cards || []); } catch {}
   const apply = m => {
-    if (m.clear) { wipe = Math.max(wipe, m.clear); for (let i = cards.length; i--;) if (cards[i].t <= wipe) cards.splice(i, 1); }
-    for (const c of m.put || []) {
-      if (c.t <= wipe || (seenAt[c.uid] || 0) > m.u) continue;
-      seenAt[c.uid] = m.u;
-      const i = cards.findIndex(x => x.uid === c.uid);
-      if (i >= 0) cards[i] = {...c, open: cards[i].open}; else cards.push(c);
-    }
-    cards.sort((a, b) => b.t - a.t); cards.length = Math.min(cards.length, 30);
-    try { localStorage.setItem(store, JSON.stringify({wipe, cards, seenAt})); } catch {}
+    if (!(m.u > last)) return;                 // an older copy, or the same one from the second server
+    last = m.u;
+    const open = new Set(cards.filter(c => c.open).map(c => c.uid));
+    cards.splice(0, cards.length, ...m.cards.map(c => ({...c, open: open.has(c.uid)})));
+    try { localStorage.setItem(store, JSON.stringify(m)); } catch {}
     render();
   };
-  const connect = () => {
-    es?.close(); say('Connecting');
-    es = new EventSource(RELAY + topic + '/sse?since=all');
-    es.onopen = () => say('Live');
-    es.onmessage = e => { queue = queue.then(async () => apply(await unseal(JSON.parse(e.data).message, key))).catch(() => {}); };
-    es.onerror = () => { say('Reconnecting'); if (es.readyState === 2) setTimeout(connect, 10000); };
+  const connect = async () => {
+    const mine = ++attempt; links.forEach(m => m.end(true)); links = []; say('Connecting');
+    try {
+      const got = await dial(m => m.subscribe(room(topic)), () => mine === attempt && say(links.some(m => m.connected) ? 'Live' : 'Reconnecting'));
+      if (mine !== attempt) return got.forEach(m => m.end(true));
+      links = got;
+      got.forEach(m => m.on('message', async (t, data) => { try { if (data.length) apply(await unseal(new TextDecoder().decode(data), key)); } catch {} }));
+    } catch { say('Reconnecting'); setTimeout(() => mine === attempt && connect(), 8000); }
   };
   const awake = () => navigator.wakeLock?.request('screen').catch(() => {});
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { connect(); awake(); } });
@@ -783,16 +796,21 @@ $('pause').onclick = () => {
   if (!paused) { armed = true; holdUntil = 0; if (spent - budgetFrom >= cfg.cap) budgetFrom = spent; }
   status(paused ? 'Paused' : 'Looking for math');
 };
-$('clear').onclick = () => { cards.length = 0; armed = false; cleared = nextStamp(); sent.clear(); render(); };
+$('clear').onclick = () => { cards.length = 0; armed = false; render(); };
 let lit = false;
 $('torch').onclick = () => stream.getVideoTracks()[0].applyConstraints({advanced: [{torch: lit = !lit}]}).catch(() => {});
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !VIEW && stream && (stream.getVideoTracks()[0].readyState === 'ended' || lock?.released)) startCamera();
 });
 
+addEventListener('DOMContentLoaded', () => render());   // the math renderer has loaded by now
 if (VIEW) startView();
 else {
-  try { cards.push(...JSON.parse(localStorage.getItem('mathlens-cards') || '[]').map(c => ({...c, checking: false, id: idOf(c)}))); stamp = cards[0]?.t || 0; } catch {}
+  try { for (const c of JSON.parse(localStorage.getItem('mathlens-cards') || '[]')) {
+    c.checking = false;
+    const i = cards.findIndex(x => same(x, c));
+    if (i < 0) cards.push(c); else if (c.test.ok && c.readable && !(cards[i].test.ok && cards[i].readable)) cards[i] = {...c, t: cards[i].t};
+  } stamp = cards[0]?.t || 0; } catch {}
   render();                                    // also re-sends everything, since the relay forgets after a while
   if (cfg.key) startCamera(); else { status('Add your API key to start'); openSettings(); }
   tick();
