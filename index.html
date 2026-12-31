@@ -47,11 +47,13 @@ label{display:block;font-weight:600;font-size:15px;margin-bottom:12px}
 label input,label select{display:block;width:100%;height:46px;margin-top:4px;border:1px solid #9aa4ae;border-radius:10px;padding:0 12px;background:#fff;color:#14181d;font-size:16px}
 #go{width:100%;background:#14181d;color:#fff}
 .view #cam,.view #clear{display:none}
-.view #sheet{padding:calc(12px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}
-.view #meta,.view #list,.view #empty{max-width:760px;margin-inline:auto}
+.view #sheet{padding:calc(4px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))}
+.view article{padding:8px 0}
 .view #cost{font-weight:600}
-.view article:first-child .q{font-size:20px}
-.view article:first-child .a{font-size:32px}
+.view .q{font-size:20px}
+.view article:first-child .q{font-size:26px}
+.view .a{line-height:1.25}
+#list article:first-child .a{font-size:36px}
 #qr{display:block;width:220px;height:220px;margin:0 auto 12px;image-rendering:pixelated}
 #url{font-size:13px}
 .row{display:flex;gap:8px;flex-wrap:wrap}.row button{flex:1;background:#eceff2;color:#14181d}.row .main{flex-basis:100%;background:#14181d;color:#fff}
@@ -591,6 +593,18 @@ function test(p) {
   return t;
 }
 
+// Answer page: make each answer as big as the screen allows, the newest biggest
+function fit() {
+  document.querySelectorAll('#list .a').forEach((a, i) => {
+    a.style.cssText = 'font-size:100px;max-width:none;white-space:nowrap';
+    const room = $('list').clientWidth - 24, wide = a.getBoundingClientRect().width - 24, tall = a.getBoundingClientRect().height - 12;
+    const most = i ? 90 : Math.max(48, innerHeight * .5), size = Math.min(100 * room / wide, 100 * most / tall, i ? 48 : 200);
+    a.style.cssText = `font-size:${Math.max(26, Math.floor(size))}px`;
+  });
+}
+let topCard = '';
+if (VIEW) { addEventListener('resize', fit); document.fonts?.addEventListener?.('loadingdone', fit); }
+
 let stamp = 0;                                 // newest card gets the highest number
 const nextStamp = () => stamp = Math.max(Date.now(), stamp + 1);
 
@@ -648,7 +662,10 @@ function render() {
     }
     return a;
   }));
-  if (!VIEW) { saveCards(); sync(); }
+  if (VIEW) {
+    fit();
+    if (cards[0] && cards[0].uid !== topCard) { topCard = cards[0].uid; $('sheet').scrollTop = 0; }   // jump to a new answer
+  } else { saveCards(); sync(); }
 }
 
 async function check(c) {
