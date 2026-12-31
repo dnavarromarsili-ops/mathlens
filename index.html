@@ -18,7 +18,7 @@ button,input,select{font:inherit}
 button{min-height:44px;border:0;border-radius:10px;padding:0 16px;font-weight:600;cursor:pointer}
 :focus-visible{outline:3px solid #ffd60a;outline-offset:2px}
 #cam{position:relative;flex:0 0 46%;overflow:hidden;background:#111418}
-video{width:100%;height:100%;object-fit:cover;display:block}
+video{width:100%;height:100%;object-fit:contain;display:block}
 #status{position:absolute;left:12px;bottom:12px;max-width:calc(100% - 24px);background:#111418e0;color:#fff;border-radius:10px;padding:8px 12px;font-size:15px}
 #status.busy{background:#ffd60a;color:#14181d}
 #status.err{background:#c62828}
@@ -58,7 +58,7 @@ label input,label select{display:block;width:100%;height:46px;margin-top:4px;bor
 #url{font-size:13px}
 .row{display:flex;gap:8px;flex-wrap:wrap}.row button{flex:1;background:#eceff2;color:#14181d}.row .main{flex-basis:100%;background:#14181d;color:#fff}
 @media(orientation:landscape){body{flex-direction:row}#cam{flex:0 0 50%}}
-@media(orientation:landscape) and (min-width:900px){#cam{flex:0 0 64%}video{object-fit:contain}}
+@media(orientation:landscape) and (min-width:700px){#cam{flex:0 0 62%}}
 </style>
 </head>
 <body>
@@ -167,15 +167,13 @@ async function listCameras() {
 }
 navigator.mediaDevices?.addEventListener?.('devicechange', listCameras);
 
-// Only the part of the frame visible on screen is used
+// The whole webcam picture is used, the same as the preview shows
 function grab(canvas, longEdge) {
-  const v = $('v'), r = v.clientWidth / v.clientHeight;
-  let w = v.videoWidth, h = v.videoHeight;
-  if (getComputedStyle(v).objectFit !== 'contain') { if (w / h > r) w = h * r; else h = w / r; }
+  const v = $('v'), w = v.videoWidth, h = v.videoHeight;
   const k = Math.min(1, longEdge / Math.max(w, h));
   canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
   const g = canvas.getContext('2d', {willReadFrequently: true});
-  g.drawImage(v, (v.videoWidth - w) / 2, (v.videoHeight - h) / 2, w, h, 0, 0, canvas.width, canvas.height);
+  g.drawImage(v, 0, 0, canvas.width, canvas.height);
   return g;
 }
 
@@ -478,9 +476,10 @@ These are already solved. If one is in the photo and matches exactly (every numb
     }
     const found = out.problems, old = known.filter((c, i) => out.already_solved.includes(i + 1));
     sure = found.length + old.length > 0 && found.every(p => p.readable);
+    const b = Date.now(); old.forEach(c => c.b = b);
     if (old.length && !old.includes(cards[0])) old.slice().reverse().forEach(c => c.t = nextStamp());
     cards.sort((a, b) => b.t - a.t); render();
-    found.slice().reverse().forEach(p => add(p, image));
+    found.slice().reverse().forEach(p => add(p, image, b));
     status(found.length ? `Solved ${found.length}` : old.length ? 'Already solved' : 'No math in view');
     if (found.length) navigator.vibrate?.(40);
   } catch (e) { failed(e); }
@@ -544,19 +543,7 @@ function tilt(src) {
   return at;
 }
 
-function setTurn(deg) { cfg.turn = Math.abs(wrap(deg)) < 1.5 ? 0 : wrap(deg); saveCfg(); showTurn(); }
-function showTurn() {                          // turn the preview too, so you see what gets sent
-  const v = $('v'), a = cfg.turn * Math.PI / 180, c = Math.abs(Math.cos(a)), n = Math.abs(Math.sin(a));
-  const W = v.clientWidth, H = v.clientHeight; if (!v.videoWidth || !W) return;
-  let k;
-  if (getComputedStyle(v).objectFit === 'contain') {
-    const f = Math.min(W / v.videoWidth, H / v.videoHeight), w = v.videoWidth * f, h = v.videoHeight * f;
-    k = Math.min(W / (w * c + h * n), H / (w * n + h * c));
-  } else k = Math.min(W / (W * c + H * n), H / (W * n + H * c));
-  v.style.transform = cfg.turn ? `rotate(${cfg.turn}deg) scale(${k})` : '';
-}
-$('v').addEventListener('loadedmetadata', showTurn); addEventListener('resize', showTurn);
-
+function setTurn(deg) { cfg.turn = Math.abs(wrap(deg)) < 1.5 ? 0 : wrap(deg); saveCfg(); }
 async function findUp(src) {
   const S = 760, sheet = document.createElement('canvas'), g = sheet.getContext('2d');
   sheet.width = sheet.height = S * 2; g.fillStyle = '#fff'; g.fillRect(0, 0, S * 2, S * 2);
@@ -593,12 +580,12 @@ function test(p) {
   return t;
 }
 
-// Answer page: make each answer as big as the screen allows, the newest biggest
+// Answer page: make the answer as big as the screen allows
 function fit() {
-  document.querySelectorAll('#list .a').forEach((a, i) => {
+  document.querySelectorAll('#list .a').forEach((a) => {
     a.style.cssText = 'font-size:100px;max-width:none;white-space:nowrap';
     const room = $('list').clientWidth - 24, wide = a.getBoundingClientRect().width - 24, tall = a.getBoundingClientRect().height - 12;
-    const most = i ? 90 : Math.max(48, innerHeight * .5), size = Math.min(100 * room / wide, 100 * most / tall, i ? 48 : 200);
+    const many = cards.length > 1, most = many ? 110 : Math.max(48, innerHeight * .5), size = Math.min(100 * room / wide, 100 * most / tall, many ? 60 : 200);
     a.style.cssText = `font-size:${Math.max(26, Math.floor(size))}px`;
   });
 }
@@ -608,14 +595,14 @@ if (VIEW) { addEventListener('resize', fit); document.fonts?.addEventListener?.(
 let stamp = 0;                                 // newest card gets the highest number
 const nextStamp = () => stamp = Math.max(Date.now(), stamp + 1);
 
-function add(p, image) {
+function add(p, image, b) {
   const i = cards.findIndex(c => same(c, p)), was = cards[i], result = test(p);
   if (was && (was.checked || was.checking || !p.readable || was.test.ok && was.readable && !result.ok)) {   // keep the better one, just move it up
-    was.t = nextStamp(); cards.sort((a, b) => b.t - a.t); render(); return;
+    was.t = nextStamp(); was.b = b; cards.sort((a, b) => b.t - a.t); render(); return;
   }
   if (was && taskOf(p) < 0) p = {...p, directions: was.directions};
   const uid = i >= 0 ? cards.splice(i, 1)[0].uid : crypto.randomUUID();
-  const c = {...p, uid, t: nextStamp(), image, test: result};
+  const c = {...p, uid, b, t: nextStamp(), image, test: result};
   cards.unshift(c);
   cards.length = Math.min(cards.length, 30);
   render();
@@ -635,9 +622,11 @@ function math(el, text) {
 }
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) math(e, text); return e; };
 
+const current = () => { const b = Math.max(0, ...cards.map(c => c.b || 0)); return cards.filter(c => (c.b || 0) === b); };
 function render() {
-  $('empty').hidden = cards.length > 0;
-  $('list').replaceChildren(...cards.map(c => {
+  const now = current();
+  $('empty').hidden = now.length > 0;
+  $('list').replaceChildren(...now.map(c => {
     const a = el('article');
     if (c.directions) a.append(el('div', 'dir', c.directions));
     a.append(el('div', 'q', c.problem));
@@ -714,7 +703,7 @@ async function unseal(text, k) {
   const d = unb64(text), body = await crypto.subtle.decrypt({name: 'AES-GCM', iv: d.slice(0, 12)}, await secret(k), d.slice(12));
   return JSON.parse(new TextDecoder().decode(await pipe(body, new DecompressionStream('deflate-raw'))));
 }
-const slim = c => ({uid: c.uid, t: c.t, directions: c.directions, problem: c.problem, readable: c.readable, steps: c.steps, answer: c.answer,
+const slim = c => ({uid: c.uid, t: c.t, b: c.b, directions: c.directions, problem: c.problem, readable: c.readable, steps: c.steps, answer: c.answer,
   note: c.note, test: c.test, checked: c.checked, checking: !!c.checking && c.test.ok === false});
 const saveCards = () => { try { localStorage.setItem('mathlens-cards', JSON.stringify(cards.map(slim))); } catch {} };
 
@@ -725,9 +714,9 @@ function sync(wait = 300) { if (cfg.share) { clearTimeout(syncTimer); syncTimer 
 const send = m => m.publish(room(cfg.share.topic), lastBody, {retain: true, qos: 1});
 async function push() {
   if (!cfg.share) return;
-  const {topic, key} = cfg.share, now = topic + JSON.stringify(cards.map(slim));
+  const {topic, key} = cfg.share, now = topic + JSON.stringify(current().map(slim));
   if (now !== lastSent) {
-    const body = await seal({u: Date.now(), cards: cards.map(slim)}, key);
+    const body = await seal({u: Date.now(), cards: current().map(slim)}, key);
     if (cfg.share.topic !== topic) return sync();
     lastSent = now; lastBody = body;
     links?.filter(m => m.connected).forEach(send);
@@ -806,7 +795,7 @@ $('f').onsubmit = () => {
   if (!stream || cfg.cam !== was) startCamera();
 };
 $('cfg').onclick = openSettings;
-$('rot').onclick = () => { setTurn(Math.round(cfg.turn / 90) * 90 + 90); sure = true; armed = true; };
+$('rot').onclick = () => { setTurn(Math.round(cfg.turn / 90) * 90 + 90); sure = true; armed = true; status('Turned a quarter turn. Scanning again.'); };
 $('scan').onclick = () => scan();
 $('pause').onclick = () => {
   setPaused(!paused);
